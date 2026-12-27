@@ -1,0 +1,98 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Validate tag before release build
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          . ./tools/ReleaseVersion.ps1
+          $release = Get-ReleaseVersion -Value $env:RELEASE_TAG -Tag
+          "version=$($release.Version)" >> $env:GITHUB_OUTPUT
+          "prerelease=$($release.Prerelease.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Restore, build, test and package
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: ./build.ps1 -Version $env:RELEASE_VERSION
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: artifacts/public-release/release/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+  publish:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: release-files
+      - name: Verify and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          IS_PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $expected = @("VoicemeeterOSD-$env:RELEASE_VERSION-win-x64-setup.exe", "VoicemeeterOSD-$env:RELEASE_VERSION-win-x64-portable.zip", 'SHA256SUMS.txt')
+          $files = @(Get-ChildItem release-files -File)
+          if ($files.Count -ne 3 -or @(Compare-Object @($files.Name | Sort-Object) @($expected | Sort-Object)).Count) { throw 'Unexpected release file set' }
+          $lines = @(Get-Content release-files/SHA256SUMS.txt)
+          if ($lines.Count -ne 2) { throw 'Expected two checksums' }
+          $seen = @()
+          foreach ($line in $lines) {
+            if ($line -notmatch '^([a-f0-9]{64})  (.+)$') { throw 'Invalid checksum line' }
+            $hash = $Matches[1]; $name = $Matches[2]
+            if ($name -notin $expected[0..1] -or $name -in $seen) { throw 'Unexpected or duplicate checksum file' }
+            $seen += $name
+            if ((Get-FileHash (Join-Path release-files $name) -Algorithm SHA256).Hash -ine $hash) { throw 'Release checksum mismatch' }
+          }
+          $existing = & gh release view $env:RELEASE_TAG --json url 2>&1
+          if ($LASTEXITCODE -eq 0) { throw "Release already exists; no files will be overwritten: $existing" }
+          if (($existing | Out-String) -notmatch 'release not found|HTTP 404') { throw "Cannot verify release absence: $existing" }
+          $notes = @'
+          **Setup** installs VoicemeeterOSD for the current user. It checks for .NET 10 Desktop Runtime x64 and offers a verified Microsoft download when needed. The runtime is not bundled.
+
+          **Portable** includes .NET and stores settings beside the executable. Extract the ZIP into a writable folder.
+
+          Both variants target Windows 10 22H2 (x64, build 19045) and Windows 11 x64. Install Voicemeeter separately. Use SHA256SUMS.txt to verify downloads.
+          '@
+          $notes | Set-Content release-notes.md -Encoding utf8
+          $arguments = @('release','create',$env:RELEASE_TAG,'--verify-tag','--title',$env:RELEASE_TAG,'--generate-notes','--notes-file','release-notes.md')
+          if ($env:IS_PRERELEASE -eq 'true') { $arguments += @('--prerelease','--latest=false') }
+          & gh @arguments @($files.FullName)
+          if ($LASTEXITCODE) { throw 'Release creation failed; existing releases/assets are never replaced automatically' }
