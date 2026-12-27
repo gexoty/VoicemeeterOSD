@@ -1,3 +1,9 @@
+> Historical initial validation of the two-job release pipeline. Its first tagged run
+> later built successfully but failed to transfer files because Actions Artifact Storage
+> quota was exhausted. The current pipeline publishes directly from one runner; see
+> [builds and delivery](build-and-release.md#delivery). This report retains the original
+> local test evidence and permission design for that earlier implementation.
+
 # CI/CD, Installer и Windows 10/11 — результаты проверки
 
 Все изменения локальные. Коммиты, теги, push, реальные Releases и изменения

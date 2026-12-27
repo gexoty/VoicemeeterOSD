@@ -2,29 +2,48 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to build and publish (for example v0.1.0)
+        required: true
+        type: string
 permissions:
   contents: read
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
   cancel-in-progress: false
 jobs:
-  build:
+  release:
     runs-on: windows-latest
-    timeout-minutes: 30
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      prerelease: ${{ steps.version.outputs.prerelease }}
+    timeout-minutes: 40
+    # GitHub scopes token permissions per job, not per step. Files stay on this runner.
+    permissions:
+      contents: write
     defaults:
       run:
         shell: pwsh
     steps:
+      - name: Select existing release tag
+        id: target
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+          PUSH_TAG: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:REQUESTED_TAG } else { $env:PUSH_TAG }
+          # Reject ref/path syntax and line breaks before passing input to checkout.
+          # Full SemVer validation is shared with build.ps1 after checkout.
+          if ($tag -cnotmatch '\Av[0-9A-Za-z.+-]+\z') { throw 'Expected an existing v-prefixed version tag' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
       - uses: actions/checkout@v7
         with:
+          ref: refs/tags/${{ steps.target.outputs.tag }}
           persist-credentials: false
       - name: Validate tag before release build
         id: version
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ steps.target.outputs.tag }}
         run: |
           . ./tools/ReleaseVersion.ps1
           $release = Get-ReleaseVersion -Value $env:RELEASE_TAG -Tag
@@ -37,41 +56,22 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: ./build.ps1 -Version $env:RELEASE_VERSION
-      - uses: actions/upload-artifact@v7
-        with:
-          name: release-files
-          path: artifacts/public-release/release/*
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
-  publish:
-    needs: build
-    runs-on: windows-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: release-files
-          path: release-files
-      - name: Verify and publish release
+      - name: Verify and publish release directly from runner
         env:
+          # Expose the publishing credential only to this step.
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          RELEASE_VERSION: ${{ needs.build.outputs.version }}
-          IS_PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          RELEASE_TAG: ${{ steps.target.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          IS_PRERELEASE: ${{ steps.version.outputs.prerelease }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
+          $releaseDirectory = Join-Path $PWD 'artifacts/public-release/release'
           $expected = @("VoicemeeterOSD-$env:RELEASE_VERSION-win-x64-setup.exe", "VoicemeeterOSD-$env:RELEASE_VERSION-win-x64-portable.zip", 'SHA256SUMS.txt')
-          $files = @(Get-ChildItem release-files -File)
+          $files = @(Get-ChildItem -LiteralPath $releaseDirectory -File)
           if ($files.Count -ne 3 -or @(Compare-Object @($files.Name | Sort-Object) @($expected | Sort-Object)).Count) { throw 'Unexpected release file set' }
-          $lines = @(Get-Content release-files/SHA256SUMS.txt)
+          $lines = @(Get-Content (Join-Path $releaseDirectory 'SHA256SUMS.txt'))
           if ($lines.Count -ne 2) { throw 'Expected two checksums' }
           $seen = @()
           foreach ($line in $lines) {
@@ -79,7 +79,7 @@ jobs:
             $hash = $Matches[1]; $name = $Matches[2]
             if ($name -notin $expected[0..1] -or $name -in $seen) { throw 'Unexpected or duplicate checksum file' }
             $seen += $name
-            if ((Get-FileHash (Join-Path release-files $name) -Algorithm SHA256).Hash -ine $hash) { throw 'Release checksum mismatch' }
+            if ((Get-FileHash (Join-Path $releaseDirectory $name) -Algorithm SHA256).Hash -ine $hash) { throw 'Release checksum mismatch' }
           }
           $existing = & gh release view $env:RELEASE_TAG --json url 2>&1
           if ($LASTEXITCODE -eq 0) { throw "Release already exists; no files will be overwritten: $existing" }

@@ -67,22 +67,41 @@ It neither creates a GitHub Release nor uploads user release files.
 
 ## Delivery
 
-`.github/workflows/release.yml` runs for pushed `v*` tags. It checks out the tagged
-commit, validates the tag before release build, and invokes the common build script.
-The build job has read-only repository permission. Only the three verified release
-files cross to a separate publish job using the Actions artifact service; only that
-job has `contents: write` and the built-in `GITHUB_TOKEN`.
+`.github/workflows/release.yml` runs for pushed `v*` tags. It also supports manual
+`workflow_dispatch` from `main`, with an existing tag supplied in the `tag` input.
+The workflow explicitly checks out `refs/tags/<tag>` in both cases: manual recovery
+builds the original tagged source, not a newer `main` commit, and never moves the tag.
+A restricted tag selector runs before checkout; full SemVer validation uses the
+shared version helper before the release build.
 
-The publish job verifies the exact filenames and SHA-256 again. Existing releases
-cause an explicit conflict; files are never silently overwritten. Concurrency is
-serialized per tag. Prereleases are marked prerelease and `--latest=false`; stable
-releases are published directly, without Draft. GitHub generates change notes and
-the workflow adds the Setup/Portable distinction, without inventing change history.
+Build, tests, packaging, checksum checks and release publication run in a **single
+Windows job**. The three release files stay on that runner and are passed directly
+to `gh release create`. There are no upload-artifact/download-artifact steps, caches
+or other intermediates that depend on GitHub Actions Artifact Storage quota.
+Release assets are uploaded directly to GitHub Releases. Ordinary release/account
+limits and network availability still apply.
+
+GitHub token permissions are job-scoped, so this release job requires
+`contents: write`; `GH_TOKEN` is exposed only to the final publishing step and
+checkout does not persist credentials. CI remains `contents: read`. No PAT or
+additional service is used. This replaces the earlier two-job design because its
+file transfer failed when the account's Actions artifact quota was exhausted.
+
+Publication starts only after successful build/tests and a second check of the
+exact three filenames and SHA-256. Existing releases cause an explicit conflict;
+files are never silently overwritten. Concurrency is serialized by the target tag,
+including manual and tag-triggered runs. Prereleases use `--prerelease --latest=false`;
+stable releases are published without Draft. GitHub generates change notes and the
+workflow adds the Setup/Portable distinction without inventing change history.
 If publication partially fails, inspect the existing release before deciding on a
 manual recovery; reruns deliberately refuse to replace it.
 
+To retry an existing tag after a workflow-only correction, select **Release → Run
+workflow**, choose `main`, and enter `v0.1.0` (or the intended tag). Re-running the old
+failed run would reuse its old workflow, so use this manual entry point instead.
+The tag and its source commit are preserved. No force-push or tag deletion is needed.
+
 Actions use official published major versions; Inno Setup is pinned to 6.7.4.
-Workflow definitions were checked locally; a remote run still requires a user push.
 
 ## First release commands (not executed by the agent)
 
